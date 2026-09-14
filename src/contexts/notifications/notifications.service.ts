@@ -65,7 +65,7 @@ export class NotificationsService {
     const channel = this.channelRegistry.get(dto.channel);
     
     try {
-      const result = await channel.send(dto.to, dto.message);
+      const result = await channel.send(dto.to, { body: dto.message });
       
       await this.incrementDailyCap();
       await this.logAudit('success', dto, correlationId, result.providerMessageId, result.metadata);

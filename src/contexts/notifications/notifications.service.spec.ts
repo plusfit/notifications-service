@@ -109,9 +109,12 @@ describe('NotificationsService (Integration)', () => {
     const dto = { channel: 'whatsapp', to: '+59891234567', message: 'Hello' };
     
     const result = await service.dispatch(dto, 'corr-123');
-    
+
     expect(result.providerMessageId).toBe('msg123');
-    
+
+    // The channel receives a payload object, not a bare string
+    expect(mockChannel.send).toHaveBeenCalledWith('+59891234567', { body: 'Hello' });
+
     // Check daily cap increment
     const today = new Date().toISOString().split('T')[0];
     const cap = await dailyCapModel.findOne({ day: today });
