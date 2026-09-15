@@ -1,5 +1,9 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document, Types } from 'mongoose';
+import {
+  NOTIFICATION_CHANNELS,
+  NotificationChannelKey,
+} from '../channels/channel-keys';
 
 export type JobDocument = Job & Document;
 
@@ -22,8 +26,8 @@ export class Job {
   @Prop({ required: true })
   message!: string;
 
-  @Prop({ required: true })
-  channel!: string;
+  @Prop({ required: true, type: String, enum: NOTIFICATION_CHANNELS })
+  channel!: NotificationChannelKey;
 
   @Prop({ type: String, enum: JobStatus, default: JobStatus.PENDING })
   status!: JobStatus;

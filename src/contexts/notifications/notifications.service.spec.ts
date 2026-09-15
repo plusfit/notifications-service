@@ -83,7 +83,7 @@ describe('NotificationsService (Integration)', () => {
   });
 
   it('should enqueue notification job with random delay', async () => {
-    const dto = { channel: 'whatsapp', to: '+59891234567', message: 'Hello' };
+    const dto = { channel: 'whatsapp' as const, to: '+59891234567', message: 'Hello' };
     
     const now = Date.now();
     const result = await service.send(dto, 'corr-123');
@@ -106,7 +106,7 @@ describe('NotificationsService (Integration)', () => {
   });
 
   it('should dispatch notification and log audit', async () => {
-    const dto = { channel: 'whatsapp', to: '+59891234567', message: 'Hello' };
+    const dto = { channel: 'whatsapp' as const, to: '+59891234567', message: 'Hello' };
     
     const result = await service.dispatch(dto, 'corr-123');
 
@@ -131,14 +131,14 @@ describe('NotificationsService (Integration)', () => {
     const today = new Date().toISOString().split('T')[0];
     await dailyCapModel.create({ day: today, count: 5 });
 
-    const dto = { channel: 'whatsapp', to: '+59891234567', message: 'Hello' };
+    const dto = { channel: 'whatsapp' as const, to: '+59891234567', message: 'Hello' };
     
     await expect(service.dispatch(dto)).rejects.toThrow('Daily message cap reached');
   });
 
   it('should log failure if channel send fails', async () => {
     mockChannel.send.mockRejectedValueOnce(new Error('Provider Error'));
-    const dto = { channel: 'whatsapp', to: '+59891234567', message: 'Hello' };
+    const dto = { channel: 'whatsapp' as const, to: '+59891234567', message: 'Hello' };
     
     await expect(service.dispatch(dto, 'corr-fail')).rejects.toThrow('Provider Error');
     
