@@ -16,6 +16,7 @@ import { Batch, BatchStatus } from './batch.schema';
 describe('DispatchProcessor', () => {
   let processor: DispatchProcessor;
   let handler: (job: AgendaJob) => Promise<void>;
+  let handlers: Record<string, (job: AgendaJob) => Promise<void>>;
   let jobModel: any;
   let batchModel: any;
   let notificationsService: { dispatch: ReturnType<typeof vi.fn> };
@@ -45,9 +46,12 @@ describe('DispatchProcessor', () => {
       findByIdAndUpdate: vi.fn().mockResolvedValue(null),
     };
     notificationsService = { dispatch: vi.fn() };
+    handlers = {};
     agenda = {
-      define: vi.fn((_name: string, fn: any) => {
-        handler = fn;
+      define: vi.fn((name: string, fn: any) => {
+        handlers[name] = fn;
+        // Existing tests drive the whatsapp queue; push has its own handler.
+        if (name === 'notifications.dispatch') handler = fn;
       }),
       start: vi.fn().mockResolvedValue(undefined),
       schedule: vi.fn().mockResolvedValue(undefined),
@@ -149,5 +153,129 @@ describe('DispatchProcessor', () => {
 
   it('registers a fail listener so Agenda failures surface in the logs', () => {
     expect(agenda.on).toHaveBeenCalledWith('fail', expect.any(Function));
+  });
+
+  /**
+   * Push runs on its own queue because the concurrency of 1 exists only to
+   * protect the single WhatsApp session. Its failures are classified, so a
+   * dead device token must not be retried while a provider hiccup must.
+   */
+  describe('push queue', () => {
+    const PUSH_QUEUE = 'notifications.dispatch.push';
+
+    const channelError = (failureCode: string, permanent: boolean, message = 'boom') =>
+      Object.assign(new Error(message), { name: 'ChannelSendError', failureCode, permanent });
+
+    const pushJobDoc = (overrides: Record<string, unknown> = {}) =>
+      buildJobDoc({
+        channel: 'push',
+        to: 'fGx9_kQ2:APA91bH-token',
+        title: 'Hoy toca pierna',
+        ...overrides,
+      });
+
+    const runPush = (data: Record<string, unknown> = {}) =>
+      handlers[PUSH_QUEUE]({
+        attrs: { data: { jobId: JOB_ID, ...data } },
+      } as unknown as AgendaJob);
+
+    it('defines a dedicated push queue with room for parallel sends', () => {
+      expect(agenda.define).toHaveBeenCalledWith(
+        PUSH_QUEUE,
+        expect.any(Function),
+        { concurrency: 10 },
+      );
+    });
+
+    it('keeps the whatsapp queue serialized', () => {
+      expect(agenda.define).toHaveBeenCalledWith(
+        'notifications.dispatch',
+        expect.any(Function),
+        { concurrency: 1 },
+      );
+    });
+
+    it('forwards the stored title and data to the dispatcher', async () => {
+      const doc = pushJobDoc({ data: { url: '/routine/today' } });
+      jobModel.findById.mockResolvedValue(doc);
+      notificationsService.dispatch.mockResolvedValue({ providerMessageId: 'ABC' });
+
+      await runPush();
+
+      expect(notificationsService.dispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          channel: 'push',
+          title: 'Hoy toca pierna',
+          data: { url: '/routine/today' },
+        }),
+      );
+    });
+
+    it('records the failure code of a dead token and does not retry it', async () => {
+      const doc = pushJobDoc();
+      jobModel.findById.mockResolvedValue(doc);
+      notificationsService.dispatch.mockRejectedValue(
+        channelError('UNREGISTERED', true, 'Requested entity was not found.'),
+      );
+
+      await runPush();
+
+      expect(doc.status).toBe(JobStatus.FAILED);
+      expect(doc.failureCode).toBe('UNREGISTERED');
+      expect(agenda.schedule).not.toHaveBeenCalled();
+    });
+
+    it('records INVALID_ARGUMENT without retrying', async () => {
+      const doc = pushJobDoc();
+      jobModel.findById.mockResolvedValue(doc);
+      notificationsService.dispatch.mockRejectedValue(
+        channelError('INVALID_ARGUMENT', true),
+      );
+
+      await runPush();
+
+      expect(doc.status).toBe(JobStatus.FAILED);
+      expect(doc.failureCode).toBe('INVALID_ARGUMENT');
+      expect(agenda.schedule).not.toHaveBeenCalled();
+    });
+
+    it('retries a transient failure on the push queue, leaving the job queued', async () => {
+      const doc = pushJobDoc();
+      jobModel.findById.mockResolvedValue(doc);
+      notificationsService.dispatch.mockRejectedValue(channelError('TRANSIENT', false));
+
+      await runPush();
+
+      expect(doc.status).toBe(JobStatus.QUEUED);
+      expect(agenda.schedule).toHaveBeenCalledWith(expect.any(Date), PUSH_QUEUE, {
+        jobId: JOB_ID,
+        sendAttempt: 1,
+      });
+      expect(batchModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('gives up on a transient failure after the third attempt', async () => {
+      const doc = pushJobDoc();
+      jobModel.findById.mockResolvedValue(doc);
+      notificationsService.dispatch.mockRejectedValue(channelError('TRANSIENT', false));
+
+      await runPush({ sendAttempt: 3 });
+
+      expect(doc.status).toBe(JobStatus.FAILED);
+      expect(doc.failureCode).toBe('TRANSIENT');
+      expect(agenda.schedule).not.toHaveBeenCalled();
+      expect(batchModel.findByIdAndUpdate).toHaveBeenCalled();
+    });
+
+    it('does not retry a plain error, preserving the whatsapp contract', async () => {
+      const doc = buildJobDoc();
+      jobModel.findById.mockResolvedValue(doc);
+      notificationsService.dispatch.mockRejectedValue(new Error('WhatsApp is not connected'));
+
+      await runHandler();
+
+      expect(doc.status).toBe(JobStatus.FAILED);
+      expect(agenda.schedule).not.toHaveBeenCalled();
+    });
   });
 });

@@ -145,4 +145,54 @@ describe('NotificationsService (Integration)', () => {
     const audit = await auditLogModel.findOne({ correlationId: 'corr-fail' });
     expect(audit?.status).toBe('failure');
   });
+
+  /**
+   * The daily cap protects the WhatsApp number from being banned. Push has no
+   * such provider limit, so counting push sends against it would silently
+   * starve the channel that actually needs the budget.
+   */
+  describe('push channel', () => {
+    const TOKEN = 'fGx9_kQ2:APA91bH-opaque-device-token';
+
+    const pushDto = {
+      channel: 'push' as const,
+      to: TOKEN,
+      title: 'Hoy toca pierna',
+      message: 'Tu rutina te espera',
+      data: { url: '/routine/today' },
+    };
+
+    it('forwards title and data to the channel', async () => {
+      await service.dispatch(pushDto, 'corr-push');
+
+      expect(mockChannel.send).toHaveBeenCalledWith(TOKEN, {
+        body: 'Tu rutina te espera',
+        title: 'Hoy toca pierna',
+        data: { url: '/routine/today' },
+      });
+    });
+
+    it('does not consume the whatsapp daily cap', async () => {
+      await service.dispatch(pushDto, 'corr-push');
+
+      const today = new Date().toISOString().split('T')[0];
+
+      expect(await dailyCapModel.findOne({ day: today })).toBeNull();
+    });
+
+    it('sends even when the whatsapp cap is already exhausted', async () => {
+      const today = new Date().toISOString().split('T')[0];
+      await dailyCapModel.create({ day: today, count: 5 });
+
+      await expect(service.dispatch(pushDto, 'corr-push')).resolves.toBeDefined();
+    });
+
+    it('still audits the send', async () => {
+      await service.dispatch(pushDto, 'corr-push-audit');
+
+      const audit = await auditLogModel.findOne({ correlationId: 'corr-push-audit' });
+
+      expect(audit?.status).toBe('success');
+    });
+  });
 });

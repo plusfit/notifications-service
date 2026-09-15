@@ -57,17 +57,32 @@ export class NotificationsService {
   }
 
   async dispatch(dto: SendNotificationDto, correlationId?: string) {
-    // Normalize phone number (already done in send, but safe for worker use)
-    dto.to = PhoneUtil.normalize(dto.to);
+    // A device token is opaque: normalizing it as a phone would corrupt it.
+    if (dto.channel !== 'push') {
+      dto.to = PhoneUtil.normalize(dto.to);
+    }
 
-    await this.checkDailyCap();
+    // The daily cap exists to keep the WhatsApp number from being banned.
+    // Push has no provider quota of that kind, so it neither checks nor
+    // consumes the budget WhatsApp needs.
+    const countsAgainstCap = dto.channel !== 'push';
+
+    if (countsAgainstCap) {
+      await this.checkDailyCap();
+    }
 
     const channel = this.channelRegistry.get(dto.channel);
-    
+
     try {
-      const result = await channel.send(dto.to, { body: dto.message });
-      
-      await this.incrementDailyCap();
+      const result = await channel.send(dto.to, {
+        body: dto.message,
+        ...(dto.title ? { title: dto.title } : {}),
+        ...(dto.data ? { data: dto.data } : {}),
+      });
+
+      if (countsAgainstCap) {
+        await this.incrementDailyCap();
+      }
       await this.logAudit('success', dto, correlationId, result.providerMessageId, result.metadata);
 
       return result;
