@@ -49,9 +49,10 @@ describe('NotificationsController.bulkDirect', () => {
 
     expect(result).toEqual(accepted);
     expect(bulkService.enqueueDirect).toHaveBeenCalledWith(
-      dto.to!.map((to) => ({ to, message: dto.message })),
+      dto.to!.map((to) => ({ to, message: dto.message, title: undefined, data: undefined })),
       'gym-backend',
       'corr-9',
+      'whatsapp',
     );
   });
 
@@ -65,7 +66,39 @@ describe('NotificationsController.bulkDirect', () => {
 
     await controller.bulkDirect(dto, 'corr-9', requestWithScopes(['bulk']));
 
-    expect(bulkService.enqueueDirect).toHaveBeenCalledWith(items, 'gym-backend', 'corr-9');
+    expect(bulkService.enqueueDirect).toHaveBeenCalledWith(
+      items,
+      'gym-backend',
+      'corr-9',
+      'whatsapp',
+    );
+  });
+
+  it('forwards the push channel and its payload to the queue', async () => {
+    bulkService.enqueueDirect.mockResolvedValue({ batchId: 'b', total: 1 });
+    const dto = Object.assign(new BulkDirectDto(), {
+      channel: 'push',
+      to: ['device-token-a'],
+      title: 'Hoy toca pierna',
+      message: 'Tu rutina te espera',
+      data: { url: '/routine/today' },
+    });
+
+    await controller.bulkDirect(dto, 'corr-push', requestWithScopes(['bulk']));
+
+    expect(bulkService.enqueueDirect).toHaveBeenCalledWith(
+      [
+        {
+          to: 'device-token-a',
+          message: 'Tu rutina te espera',
+          title: 'Hoy toca pierna',
+          data: { url: '/routine/today' },
+        },
+      ],
+      'gym-backend',
+      'corr-push',
+      'push',
+    );
   });
 
   it('accepts the admin scope as well', async () => {

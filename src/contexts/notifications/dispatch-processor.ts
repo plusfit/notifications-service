@@ -5,12 +5,34 @@ import { Agenda, Job as AgendaJob } from 'agenda';
 import { NotificationsService } from './notifications.service';
 import { Job, JobDocument, JobStatus } from './job.schema';
 import { Batch, BatchDocument, BatchStatus } from './batch.schema';
+import { NOTIFICATION_CHANNELS } from '../channels/channel-keys';
+import { QUEUE_CONCURRENCY, queueFor } from './queue-names';
+import { ChannelFailureCode } from '../channels/channel-send-error';
+
+interface DispatchJobData {
+  jobId: string;
+  /** Attempts at LOADING the job document. */
+  attempt?: number;
+  /** Attempts at SENDING after a transient provider failure. */
+  sendAttempt?: number;
+}
+
+/** Shape of a classified channel failure, as it crosses the service boundary. */
+interface ClassifiedFailure {
+  failureCode: ChannelFailureCode;
+  permanent: boolean;
+}
+
+const isClassifiedFailure = (error: unknown): error is Error & ClassifiedFailure =>
+  typeof (error as ClassifiedFailure)?.failureCode === 'string' &&
+  typeof (error as ClassifiedFailure)?.permanent === 'boolean';
 
 @Injectable()
 export class DispatchProcessor implements OnModuleInit {
   private readonly logger = new Logger(DispatchProcessor.name);
 
   private static readonly MAX_LOAD_ATTEMPTS = 3;
+  private static readonly MAX_SEND_ATTEMPTS = 3;
   private static readonly RETRY_BACKOFF_MS = 60000;
 
   constructor(
@@ -21,13 +43,21 @@ export class DispatchProcessor implements OnModuleInit {
   ) {}
 
   onModuleInit() {
-    this.agenda.define('notifications.dispatch', async (agendaJob: AgendaJob) => {
-      const data = agendaJob.attrs.data as { jobId: string; attempt?: number };
-      const jobId = data?.jobId;
-      if (jobId) {
-        await this.processJob(jobId, data.attempt ?? 0);
-      }
-    }, { concurrency: 1 });
+    // One queue per channel: concurrency 1 exists only to protect the single
+    // WhatsApp session, and holding push behind it would serialize reminders
+    // that have no provider limit at all.
+    for (const channel of NOTIFICATION_CHANNELS) {
+      this.agenda.define(
+        queueFor(channel),
+        async (agendaJob: AgendaJob) => {
+          const data = agendaJob.attrs.data as DispatchJobData;
+          if (data?.jobId) {
+            await this.processJob(data.jobId, data.attempt ?? 0, data.sendAttempt ?? 0);
+          }
+        },
+        { concurrency: QUEUE_CONCURRENCY[channel] },
+      );
+    }
 
     // Agenda stores failReason in Mongo but says nothing otherwise, so a job
     // that dies before touching its Job document used to fail in total silence.
@@ -40,7 +70,7 @@ export class DispatchProcessor implements OnModuleInit {
     this.agenda.start().then(() => this.logger.log('Agenda processor started'));
   }
 
-  private async processJob(jobId: string, attempt: number) {
+  private async processJob(jobId: string, attempt: number, sendAttempt = 0) {
     let job: JobDocument | null;
 
     try {
@@ -63,6 +93,8 @@ export class DispatchProcessor implements OnModuleInit {
         channel: job.channel,
         to: job.to,
         message: job.message,
+        title: job.title,
+        data: job.data,
       });
 
       job.status = JobStatus.DISPATCHED;
@@ -83,16 +115,46 @@ export class DispatchProcessor implements OnModuleInit {
         if (job.batchId) {
           await this.cancelRemainingBatchJobs(job.batchId);
         }
+      } else if (
+        isClassifiedFailure(error) &&
+        !error.permanent &&
+        sendAttempt < DispatchProcessor.MAX_SEND_ATTEMPTS
+      ) {
+        // The provider was momentarily unable to accept the message. Leave the
+        // job QUEUED and do not advance the batch, so the retry can complete it.
+        await this.scheduleSendRetry(job, sendAttempt, error);
       } else {
         job.status = JobStatus.FAILED;
         job.error = error?.message || 'Unknown error';
+        if (isClassifiedFailure(error)) {
+          job.failureCode = error.failureCode;
+        }
         await job.save();
-        
+
         if (job.batchId) {
           await this.updateBatchProgress(job.batchId, 'failure');
         }
       }
     }
+  }
+
+  /** Re-queues a job on its own channel queue after a transient failure. */
+  private async scheduleSendRetry(
+    job: JobDocument,
+    sendAttempt: number,
+    error: Error & ClassifiedFailure,
+  ) {
+    const nextAttempt = sendAttempt + 1;
+    const runAt = new Date(Date.now() + nextAttempt * DispatchProcessor.RETRY_BACKOFF_MS);
+
+    this.logger.warn(
+      `Transient failure sending job ${job._id} (${error.message}). Retry ${nextAttempt} at ${runAt.toISOString()}`,
+    );
+
+    await this.agenda.schedule(runAt, queueFor(job.channel), {
+      jobId: job._id.toString(),
+      sendAttempt: nextAttempt,
+    });
   }
 
   private async scheduleRetry(jobId: string, attempt: number, error: Error) {
@@ -110,7 +172,10 @@ export class DispatchProcessor implements OnModuleInit {
       `Could not load job ${jobId} (${error?.message}). Retry ${nextAttempt} at ${runAt.toISOString()}`,
     );
 
-    await this.agenda.schedule(runAt, 'notifications.dispatch', {
+    // The channel is unknown here: the job document is exactly what could not
+    // be read. The whatsapp queue is the safe default, since only a job that
+    // loads can tell us it belongs on another one.
+    await this.agenda.schedule(runAt, queueFor('whatsapp'), {
       jobId,
       attempt: nextAttempt,
     });

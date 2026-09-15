@@ -84,9 +84,20 @@ export class NotificationsController {
     // The DTO guarantees exactly one shape; expand the shared-message one here
     // so the service only ever sees per-recipient rows.
     const recipients =
-      dto.items ?? dto.to!.map((to) => ({ to, message: dto.message! }));
+      dto.items ??
+      dto.to!.map((to) => ({
+        to,
+        message: dto.message!,
+        title: dto.title,
+        data: dto.data,
+      }));
 
-    return this.bulkService.enqueueDirect(recipients, req.apiKey.name, correlationId);
+    return this.bulkService.enqueueDirect(
+      recipients,
+      req.apiKey.name,
+      correlationId,
+      dto.channel,
+    );
   }
 
   @Get('history')

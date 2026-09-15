@@ -231,4 +231,138 @@ describe('BulkService.enqueueDirect (Integration)', () => {
 
     expect(result.total).toBe(5);
   });
+
+  /**
+   * The anti-burst spacing and the single-session queue exist to keep WhatsApp
+   * from banning the number. Push has neither constraint, so it gets its own
+   * queue and leaves immediately.
+   */
+  describe('push channel', () => {
+    const TOKEN_A = 'fGx9_kQ2:APA91bH-token-a';
+    const TOKEN_B = 'dQw4_w9Wg:APA91bX-token-b';
+
+    const pushItems = [
+      { to: TOKEN_A, title: 'Hoy toca pierna', message: 'Tu rutina te espera' },
+      { to: TOKEN_B, title: 'Hoy toca espalda', message: 'Tu rutina te espera' },
+    ];
+
+    it('routes push jobs to their own queue', async () => {
+      await service.enqueueDirect(pushItems, 'gym-backend', 'corr-push', 'push');
+
+      const queues = mockAgenda.schedule.mock.calls.map((call) => call[1]);
+
+      expect(queues).toEqual(['notifications.dispatch.push', 'notifications.dispatch.push']);
+    });
+
+    it('keeps whatsapp on the original queue', async () => {
+      await service.enqueueDirect(sameMessage(['+59891234567'], 'Hola'), 'gym-backend');
+
+      expect(mockAgenda.schedule.mock.calls[0][1]).toBe('notifications.dispatch');
+    });
+
+    it('schedules every push job immediately, with no cumulative spacing', async () => {
+      const before = Date.now();
+
+      const result = await service.enqueueDirect(pushItems, 'gym-backend', 'corr', 'push');
+
+      const jobs = await jobModel.find({ batchId: result.batchId });
+
+      for (const job of jobs) {
+        // Without spacing each job is due now, not DELAY_MS * position later.
+        expect(job.scheduledFor.getTime()).toBeLessThan(before + DELAY_MS);
+      }
+    });
+
+    it('still spaces whatsapp jobs cumulatively', async () => {
+      const result = await service.enqueueDirect(
+        sameMessage(['+59891234567', '+59891234568'], 'Hola'),
+        'gym-backend',
+      );
+
+      const jobs = await jobModel
+        .find({ batchId: result.batchId })
+        .sort({ scheduledFor: 1 });
+
+      const gap = jobs[1].scheduledFor.getTime() - jobs[0].scheduledFor.getTime();
+
+      expect(gap).toBe(DELAY_MS);
+    });
+
+    it('persists the channel, title and data on each job', async () => {
+      const result = await service.enqueueDirect(
+        [{ to: TOKEN_A, title: 'Hoy', message: 'Cuerpo', data: { url: '/routine' } }],
+        'gym-backend',
+        'corr',
+        'push',
+      );
+
+      const job = await jobModel.findOne({ batchId: result.batchId });
+
+      expect(job?.channel).toBe('push');
+      expect(job?.title).toBe('Hoy');
+      expect(job?.message).toBe('Cuerpo');
+      expect(job?.data).toEqual({ url: '/routine' });
+    });
+
+    it('deduplicates by device token, first entry winning', async () => {
+      const result = await service.enqueueDirect(
+        [
+          { to: TOKEN_A, title: 'Primero', message: 'Uno' },
+          { to: TOKEN_A, title: 'Segundo', message: 'Dos' },
+        ],
+        'gym-backend',
+        'corr',
+        'push',
+      );
+
+      const jobs = await jobModel.find({ batchId: result.batchId });
+
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0].title).toBe('Primero');
+    });
+  });
+
+  /**
+   * The gym backend prunes dead device tokens from this response, so a failed
+   * job has to say WHY it failed, not just that it did.
+   */
+  describe('getBatch failures', () => {
+    it('lists failed recipients with their failure code', async () => {
+      const result = await service.enqueueDirect(
+        [
+          { to: 'token-dead', title: 'Hoy', message: 'Hola' },
+          { to: 'token-live', title: 'Hoy', message: 'Hola' },
+        ],
+        'gym-backend',
+        'corr',
+        'push',
+      );
+
+      await jobModel.updateOne(
+        { to: 'token-dead' },
+        { status: JobStatus.FAILED, failureCode: 'UNREGISTERED', error: 'not found' },
+      );
+
+      const batch = await service.getBatch(String(result.batchId));
+
+      expect(batch?.failures).toEqual([
+        { to: 'token-dead', failureCode: 'UNREGISTERED' },
+      ]);
+    });
+
+    it('reports no failures for a healthy batch', async () => {
+      const result = await service.enqueueDirect(
+        sameMessage(['+59891234567'], 'Hola'),
+        'gym-backend',
+      );
+
+      const batch = await service.getBatch(String(result.batchId));
+
+      expect(batch?.failures).toEqual([]);
+    });
+
+    it('returns null for an unknown batch id', async () => {
+      expect(await service.getBatch('not-an-object-id')).toBeNull();
+    });
+  });
 });

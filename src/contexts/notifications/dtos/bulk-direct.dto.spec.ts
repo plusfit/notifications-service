@@ -263,4 +263,131 @@ describe('BulkDirectDto', () => {
       expect(errors).toHaveLength(0);
     });
   });
+
+  /**
+   * Push addresses devices, not phones, so the recipient rule has to follow the
+   * channel. The default stays whatsapp so every existing caller is unaffected.
+   */
+  describe('push channel', () => {
+    const TOKEN = 'fGx9_kQ2:APA91bH-opaque-device-token';
+    const OTHER_TOKEN = 'dQw4_w9Wg:APA91bX-another-device-token';
+
+    const propertiesOf = async (payload: Record<string, unknown>) =>
+      (await validationErrorsOf(payload)).map((e) => e.property);
+
+    it('defaults to whatsapp when no channel is given', async () => {
+      const dto = plainToInstance(BulkDirectDto, { to: ['+59891234567'], message: 'Hola' });
+
+      expect(dto.channel).toBe('whatsapp');
+    });
+
+    it('rejects an unknown channel', async () => {
+      expect(
+        await propertiesOf({ channel: 'telegram', to: ['+59891234567'], message: 'Hola' }),
+      ).toContain('channel');
+    });
+
+    it('accepts device tokens in the shared-message shape', async () => {
+      const errors = await validationErrorsOf({
+        channel: 'push',
+        to: [TOKEN, OTHER_TOKEN],
+        title: 'Hoy toca pierna',
+        message: 'Tu rutina te espera',
+      });
+
+      expect(errors).toHaveLength(0);
+    });
+
+    it('still rejects device tokens when the channel is whatsapp', async () => {
+      expect(await propertiesOf({ to: [TOKEN], message: 'Hola' })).toContain('to');
+    });
+
+    it('rejects a blank device token', async () => {
+      expect(
+        await propertiesOf({ channel: 'push', to: ['   '], title: 'Hoy', message: 'Hola' }),
+      ).toContain('to');
+    });
+
+    it('requires a title for the shared-message shape', async () => {
+      expect(
+        await propertiesOf({ channel: 'push', to: [TOKEN], message: 'Hola' }),
+      ).toContain('title');
+    });
+
+    it('accepts device tokens in the per-recipient shape', async () => {
+      const errors = await validationErrorsOf({
+        channel: 'push',
+        items: [
+          { to: TOKEN, title: 'Hola Ana', message: 'Hoy toca pierna' },
+          { to: OTHER_TOKEN, title: 'Hola Luis', message: 'Hoy toca espalda' },
+        ],
+      });
+
+      expect(errors).toHaveLength(0);
+    });
+
+    it('requires a title on every item when the channel is push', async () => {
+      expect(
+        await propertiesOf({
+          channel: 'push',
+          items: [
+            { to: TOKEN, title: 'Hola Ana', message: 'Hoy toca pierna' },
+            { to: OTHER_TOKEN, message: 'Hoy toca espalda' },
+          ],
+        }),
+      ).toContain('items');
+    });
+
+    it('rejects an item token that is blank', async () => {
+      expect(
+        await propertiesOf({
+          channel: 'push',
+          items: [{ to: '  ', title: 'Hola', message: 'Hola' }],
+        }),
+      ).toContain('items');
+    });
+
+    it('carries an optional data map', async () => {
+      const errors = await validationErrorsOf({
+        channel: 'push',
+        to: [TOKEN],
+        title: 'Hoy toca pierna',
+        message: 'Tu rutina te espera',
+        data: { url: '/routine/today' },
+      });
+
+      expect(errors).toHaveLength(0);
+    });
+
+    it('rejects a data map with non-string values', async () => {
+      expect(
+        await propertiesOf({
+          channel: 'push',
+          to: [TOKEN],
+          title: 'Hoy',
+          message: 'Hola',
+          data: { attempts: 3 },
+        }),
+      ).toContain('data');
+    });
+
+    it('carries an optional data map per item', async () => {
+      const errors = await validationErrorsOf({
+        channel: 'push',
+        items: [
+          { to: TOKEN, title: 'Hola Ana', message: 'Hoy toca pierna', data: { url: '/r/1' } },
+        ],
+      });
+
+      expect(errors).toHaveLength(0);
+    });
+
+    it('does not require a title for whatsapp items', async () => {
+      const errors = await validationErrorsOf({
+        items: [{ to: '+59891234567', message: 'Hola Ana' }],
+      });
+
+      expect(errors).toHaveLength(0);
+    });
+  });
 });

@@ -7,11 +7,17 @@ import { Batch, BatchDocument, BatchStatus } from './batch.schema';
 import { Job, JobDocument, JobStatus } from './job.schema';
 import { CsvRow } from './csv-parser.service';
 import { EnvVars } from '../../config/env.validation';
+import { NotificationChannelKey } from '../channels/channel-keys';
+import { queueFor } from './queue-names';
 
-/** One bulk row: a phone and the message that ships to it. */
+/** One bulk row: an address and the message that ships to it. */
 export interface BulkRecipient {
+  /** E.164 phone for whatsapp, device token for push. */
   to: string;
   message: string;
+  /** Heading. Required by push, ignored by whatsapp. */
+  title?: string;
+  data?: Record<string, string>;
 }
 
 @Injectable()
@@ -80,70 +86,112 @@ export class BulkService {
    * of created one await at a time — the serial insert is what forced the CSV
    * flow to cap files at 45 recipients to stay inside the proxy timeout.
    */
-  async enqueueDirect(recipients: BulkRecipient[], apiKeyName: string, correlationId?: string) {
-    // First occurrence wins: a phone shared by two clients gets one message.
-    const uniqueByPhone = new Map<string, string>();
+  async enqueueDirect(
+    recipients: BulkRecipient[],
+    apiKeyName: string,
+    correlationId?: string,
+    channel: NotificationChannelKey = 'whatsapp',
+  ) {
+    // First occurrence wins: an address shared by two clients gets one message.
+    const uniqueByRecipient = new Map<string, BulkRecipient>();
     for (const recipient of recipients) {
-      if (!uniqueByPhone.has(recipient.to)) {
-        uniqueByPhone.set(recipient.to, recipient.message);
+      if (!uniqueByRecipient.has(recipient.to)) {
+        uniqueByRecipient.set(recipient.to, recipient);
       }
     }
 
     const maxRows = this.configService.get('BULK_MAX_ROWS', { infer: true });
-    if (uniqueByPhone.size > maxRows) {
+    if (uniqueByRecipient.size > maxRows) {
       throw new BadRequestException(`Recipient list exceeds maximum of ${maxRows} rows`);
     }
 
     const batch = await this.batchModel.create({
       fileName: 'direct-send',
-      totalRows: uniqueByPhone.size,
+      totalRows: uniqueByRecipient.size,
       apiKeyName,
       correlationId,
       status: BatchStatus.PROCESSING,
     });
 
-    const delayMin = this.configService.get('DELAY_MIN_MS', { infer: true });
-    const delayMax = this.configService.get('DELAY_MAX_MS', { infer: true });
-
-    // Same anti-burst spacing as the CSV path: cumulative random delays so the
-    // messages trickle out instead of leaving in one blast.
     const now = Date.now();
     let cumulativeDelay = 0;
-    const jobDocs = [...uniqueByPhone.entries()].map(([to, message]) => {
-      cumulativeDelay += Math.floor(Math.random() * (delayMax - delayMin + 1)) + delayMin;
+
+    const jobDocs = [...uniqueByRecipient.values()].map((recipient) => {
+      cumulativeDelay += this.spacingFor(channel);
       return {
         batchId: batch._id as Types.ObjectId,
-        to,
-        message,
-        channel: 'whatsapp',
+        to: recipient.to,
+        message: recipient.message,
+        title: recipient.title,
+        data: recipient.data,
+        channel,
         status: JobStatus.QUEUED,
         scheduledFor: new Date(now + cumulativeDelay),
       };
     });
 
     const jobs = await this.jobModel.insertMany(jobDocs);
+    const queue = queueFor(channel);
 
     await Promise.all(
       jobs.map((job) =>
-        this.agenda.schedule(job.scheduledFor, 'notifications.dispatch', {
+        this.agenda.schedule(job.scheduledFor, queue, {
           jobId: job._id.toString(),
         }),
       ),
     );
 
     this.logger.log(
-      `Direct batch ${batch._id} enqueued: ${uniqueByPhone.size} recipients over ${cumulativeDelay}ms`,
+      `Direct batch ${batch._id} enqueued on ${queue}: ${uniqueByRecipient.size} recipients over ${cumulativeDelay}ms`,
     );
 
     return {
       batchId: batch._id,
-      total: uniqueByPhone.size,
+      total: uniqueByRecipient.size,
     };
   }
 
+  /**
+   * Anti-burst spacing between rows.
+   *
+   * It exists to stop WhatsApp from banning the number for blasting. Push has
+   * no such provider limit, so spacing it would only delay reminders that are
+   * time-sensitive by nature.
+   */
+  private spacingFor(channel: NotificationChannelKey): number {
+    if (channel === 'push') return 0;
+
+    const delayMin = this.configService.get('DELAY_MIN_MS', { infer: true });
+    const delayMax = this.configService.get('DELAY_MAX_MS', { infer: true });
+
+    return Math.floor(Math.random() * (delayMax - delayMin + 1)) + delayMin;
+  }
+
+  /**
+   * Batch status plus the per-recipient failure codes.
+   *
+   * The counters alone cannot tell the caller WHICH device tokens are dead, and
+   * that is precisely what the gym backend needs in order to prune them.
+   */
   async getBatch(id: string) {
     if (!Types.ObjectId.isValid(id)) return null;
-    return this.batchModel.findById(id).exec();
+
+    const batch = await this.batchModel.findById(id).exec();
+    if (!batch) return null;
+
+    const failed = await this.jobModel
+      .find({ batchId: batch._id, status: JobStatus.FAILED })
+      .select('to failureCode')
+      .lean()
+      .exec();
+
+    return {
+      ...batch.toObject(),
+      failures: failed.map((job) => ({
+        to: job.to,
+        failureCode: job.failureCode,
+      })),
+    };
   }
 
   async getJob(id: string) {

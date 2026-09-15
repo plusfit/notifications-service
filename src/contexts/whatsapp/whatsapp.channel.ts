@@ -1,6 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { INotificationChannel, NotificationResult } from '../channels/inotification-channel';
+import {
+  INotificationChannel,
+  NotificationPayload,
+  NotificationResult,
+} from '../channels/inotification-channel';
 import { WhatsAppService } from './whatsapp.service';
 import { EnvVars } from '../../config/env.validation';
 import CircuitBreaker from 'opossum';
@@ -29,8 +33,9 @@ export class WhatsAppChannel implements INotificationChannel {
     this.breaker.on('close', () => this.logger.log('WhatsApp Circuit Breaker CLOSED'));
   }
 
-  async send(to: string, message: string): Promise<NotificationResult> {
-    return this.breaker.fire(to, message);
+  async send(to: string, payload: NotificationPayload): Promise<NotificationResult> {
+    // WhatsApp renders plain text only: title and data are not applicable here.
+    return this.breaker.fire(to, payload.body);
   }
 
   private async sendInternal(to: string, message: string): Promise<NotificationResult> {
