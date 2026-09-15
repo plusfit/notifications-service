@@ -8,6 +8,7 @@ import { validateEnv, EnvVars } from '../config/env.validation';
 import { AgendaModule } from '../config/agenda.module';
 import { ApiKeysModule } from '../contexts/api-keys/api-keys.module';
 import { ChannelsModule } from '../contexts/channels/channels.module';
+import { PushModule } from '../contexts/channels/push/push.module';
 import { WhatsAppModule } from '../contexts/whatsapp/whatsapp.module';
 import { NotificationsModule } from '../contexts/notifications/notifications.module';
 import { CorrelationIdMiddleware } from '../shared/middleware/correlation-id.middleware';
@@ -34,6 +35,7 @@ import { LoggerMiddleware } from '../shared/middleware/logger.middleware';
     AgendaModule,
     ApiKeysModule,
     ChannelsModule,
+    PushModule,
     WhatsAppModule,
     NotificationsModule,
   ],
